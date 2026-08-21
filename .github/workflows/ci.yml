@@ -36,3 +36,14 @@ jobs:
 
       - name: Run checks
         run: npm run check
+
+      - name: Pack extension
+        # An untagged build, so pack.sh omits `version-name` - only a tagged
+        # release claims a version.
+        run: npm run pack
+
+      - name: Validate bundle with Shexli
+        # Runs the analyzer extensions.gnome.org recommends, on every push and
+        # pull request, so review-guideline regressions are caught here rather
+        # than at release time.
+        run: npm run validate

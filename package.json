@@ -1,6 +1,6 @@
 {
   "name": "airgradient-gnome-extension",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "description": "GNOME Shell 50+ panel extension for AirGradient sensors.",
   "type": "module",
   "private": true,

@@ -3,5 +3,6 @@
   "name": "AirGradient Monitor",
   "description": "Display AirGradient local-server readings in the GNOME Shell panel.",
   "shell-version": ["50"],
+  "url": "https://github.com/worxbend/airgradient-gnome-extension",
   "gettext-domain": "airgradient-gnome-extension"
 }

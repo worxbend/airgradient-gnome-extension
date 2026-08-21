@@ -1,33 +1,28 @@
-// Shared config compatibility layer for airgradient-desktop. The extension uses
-// this file instead of GSettings so both applications edit the same device URL
-// and refresh preferences.
+// Shared config contract for the `airgradient-desktop` application.
+//
+// The extension deliberately does NOT use GSettings. Both applications read and
+// write the same JSON file so a URL typed in either one takes effect in both.
+// This module owns only the *shape* of that config plus the pure normalization
+// rules; the actual file and environment access lives in `desktopConfigStore.js`.
+//
+// Keeping this half free of GNOME imports is what lets `tests/config-smoke.mjs`
+// run the normalization rules under plain Node, with no Shell session required.
 export const DEFAULT_REFRESH_INTERVAL_SECS = 30;
-export const MIN = 5;
-export const MAX = 3600;
+export const MIN_REFRESH_INTERVAL_SECS = 5;
+export const MAX_REFRESH_INTERVAL_SECS = 3600;
 
 const CONFIG_DIR_NAME = "airgradient-desktop";
 const CONFIG_FILE_NAME = "config.json";
 
+/** The path the AirGradient device serves its latest reading from. */
+const MEASUREMENTS_PATH = "/measures/current";
+
+/** Returns `value` as a trimmed string, or `null` when it is absent or blank. */
 function nonEmptyText(value) {
     if (value === null || value === undefined) return null;
 
     const text = String(value).trim();
     return text.length === 0 ? null : text;
-}
-
-function getGjsGLib() {
-    return globalThis.imports?.gi?.GLib ?? null;
-}
-
-function getNodeFs() {
-    return globalThis.process?.getBuiltinModule?.("fs") ?? null;
-}
-
-function getEnv(name) {
-    const GLib = getGjsGLib();
-    const value = GLib ? GLib.getenv(name) : globalThis.process?.env?.[name];
-
-    return nonEmptyText(value);
 }
 
 function trimTrailingSlashes(path) {
@@ -45,15 +40,36 @@ function appendPath(base, leaf) {
     return `${cleanedBase}/${leaf}`;
 }
 
-function configDirPath() {
-    const base =
-        getEnv("XDG_CONFIG_HOME") ??
-        (getEnv("HOME") ? appendPath(getEnv("HOME"), ".config") : ".");
+/**
+ * Builds the config *directory* from environment values instead of reading the
+ * environment itself, so the rule can be tested without a GJS runtime.
+ *
+ * Precedence matches the XDG base-directory spec: `$XDG_CONFIG_HOME`, else
+ * `$HOME/.config`, else the current directory as a last resort.
+ */
+export function configDirPathFrom(xdgConfigHome, home) {
+    const xdg = nonEmptyText(xdgConfigHome);
+    const homeDir = nonEmptyText(home);
+    const base = xdg ?? (homeDir ? appendPath(homeDir, ".config") : ".");
 
     return appendPath(base, CONFIG_DIR_NAME);
 }
 
-function parseServerCandidate(raw) {
+/** Builds the full `config.json` path. See {@link configDirPathFrom}. */
+export function configPathFrom(xdgConfigHome, home) {
+    return appendPath(configDirPathFrom(xdgConfigHome, home), CONFIG_FILE_NAME);
+}
+
+/**
+ * Accepts what a user is likely to type — `192.168.1.201`, `http://host/page`,
+ * `HTTPS://host` — and returns a bare `scheme://host` base URL, or `null` when
+ * the input cannot be a local-server address.
+ *
+ * Path, query, and fragment are stripped because the extension always appends
+ * its own endpoint path; a missing scheme defaults to `http` because these are
+ * LAN devices without certificates.
+ */
+export function normalizeServerUrl(raw) {
     const trimmed = nonEmptyText(raw);
     if (trimmed === null) return null;
 
@@ -71,7 +87,49 @@ function parseServerCandidate(raw) {
     return `${scheme}://${host.replace(/\/+$/u, "")}`;
 }
 
-function normalizedConfig(config) {
+/** The URL the HTTP client polls for a `server_url` base. */
+export function endpointForServerUrl(serverUrl) {
+    return `${trimTrailingSlashes(serverUrl)}${MEASUREMENTS_PATH}`;
+}
+
+/**
+ * Clamps rather than rejects: an out-of-range value in a hand-edited file
+ * should still produce a working extension, not a broken one. This is the only
+ * clamp in the codebase — callers can trust a normalized config.
+ */
+export function normalizeRefreshInterval(secs) {
+    if (secs === null || secs === undefined || secs === "")
+        return DEFAULT_REFRESH_INTERVAL_SECS;
+
+    const value = Number(secs);
+
+    if (!Number.isFinite(value)) return DEFAULT_REFRESH_INTERVAL_SECS;
+
+    return Math.round(
+        Math.min(
+            MAX_REFRESH_INTERVAL_SECS,
+            Math.max(MIN_REFRESH_INTERVAL_SECS, value),
+        ),
+    );
+}
+
+/** The config used when no file exists yet, or when one cannot be understood. */
+export function defaultConfig() {
+    return {
+        server_url: null,
+        refresh_interval_secs: DEFAULT_REFRESH_INTERVAL_SECS,
+        notifications_enabled: true,
+        start_minimized: false,
+    };
+}
+
+/**
+ * Coerces arbitrary parsed JSON into the full config shape. Every field is
+ * given a value, so consumers never have to handle a partially populated
+ * config. `start_minimized` is meaningless for a Shell extension but is
+ * preserved so saving from here does not destroy the desktop app's setting.
+ */
+export function normalizedConfig(config) {
     const source = config && typeof config === "object" ? config : {};
 
     return {
@@ -90,86 +148,13 @@ function normalizedConfig(config) {
     };
 }
 
-function readFileText(path) {
-    const GLib = getGjsGLib();
-    if (GLib) {
-        const [, contents] = GLib.file_get_contents(path);
-        return new TextDecoder().decode(contents);
-    }
-
-    const fs = getNodeFs();
-    if (fs) return fs.readFileSync(path, "utf8");
-
-    return null;
-}
-
-function ensureDirectory(path) {
-    const GLib = getGjsGLib();
-    if (GLib) {
-        GLib.mkdir_with_parents(path, 0o700);
-        return;
-    }
-
-    const fs = getNodeFs();
-    if (fs) fs.mkdirSync(path, { recursive: true, mode: 0o700 });
-}
-
-function writeFileText(path, contents) {
-    const GLib = getGjsGLib();
-    if (GLib) {
-        GLib.file_set_contents(path, contents);
-        return;
-    }
-
-    const fs = getNodeFs();
-    if (fs) fs.writeFileSync(path, contents, "utf8");
-}
-
-export function getConfigPath() {
-    return appendPath(configDirPath(), CONFIG_FILE_NAME);
-}
-
-export function normalizeServerUrl(raw) {
-    return parseServerCandidate(raw);
-}
-
-export function normalizeRefreshInterval(secs) {
-    if (secs === null || secs === undefined || secs === "")
-        return DEFAULT_REFRESH_INTERVAL_SECS;
-
-    const value = Number(secs);
-
-    if (!Number.isFinite(value)) return DEFAULT_REFRESH_INTERVAL_SECS;
-
-    return Math.round(Math.min(MAX, Math.max(MIN, value)));
-}
-
-export function defaultConfig() {
-    return {
-        server_url: null,
-        refresh_interval_secs: DEFAULT_REFRESH_INTERVAL_SECS,
-        notifications_enabled: true,
-        start_minimized: false,
-    };
-}
-
-export function readDesktopConfig() {
-    try {
-        const raw = readFileText(getConfigPath());
-        if (raw === null) return defaultConfig();
-
-        return normalizedConfig(JSON.parse(raw));
-    } catch {
-        return defaultConfig();
-    }
-}
-
-export function writeDesktopConfig(config) {
-    const nextConfig = normalizedConfig(config);
-    const path = getConfigPath();
-
-    ensureDirectory(configDirPath());
-    writeFileText(path, `${JSON.stringify(nextConfig, null, 2)}\n`);
-
-    return nextConfig;
+/**
+ * Compares two normalized configs field by field. The field list is derived
+ * from `defaultConfig()` so adding a setting there cannot be forgotten here —
+ * a missed field would mean a changed setting silently fails to take effect.
+ */
+export function configsEqual(left, right) {
+    return Object.keys(defaultConfig()).every(
+        (key) => left?.[key] === right?.[key],
+    );
 }

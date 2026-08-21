@@ -3,7 +3,6 @@ import js from "@eslint/js";
 const gjsGlobals = {
     console: "readonly",
     globalThis: "readonly",
-    logError: "readonly",
     TextDecoder: "readonly",
 };
 

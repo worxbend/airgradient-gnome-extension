@@ -2,8 +2,13 @@
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
 
-import { getConfigPath } from "./desktopConfig.js";
+import { getConfigPath } from "./desktopConfigStore.js";
 
+/**
+ * Watches the shared config file and invokes `onChanged` when it is edited —
+ * by this extension's preferences window, by the desktop application, or by
+ * hand — so both applications converge without either polling.
+ */
 export class DesktopConfigMonitor {
     constructor(onChanged) {
         this._monitor = null;
@@ -29,7 +34,7 @@ export class DesktopConfigMonitor {
                 });
             });
         } catch (error) {
-            logError(error, "AirGradient config monitor failed");
+            console.error("AirGradient config monitor failed", error);
         }
     }
 

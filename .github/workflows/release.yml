@@ -145,11 +145,55 @@ jobs:
           EGO_PASSWORD: ${{ secrets.EGO_PASSWORD }}
           RELEASE_ASSET: ${{ steps.release.outputs.asset }}
         run: |
+          # Secrets pasted into the GitHub UI, or piped in with
+          # `gh secret set < file`, frequently carry a trailing newline. It is
+          # invisible in the settings page but is sent verbatim as part of the
+          # username or password, and extensions.gnome.org answers with a
+          # generic "Login or password invalid" that gives no hint why.
+          # Stripping surrounding whitespace makes that class of failure
+          # impossible; the report below says whether it actually mattered,
+          # without revealing either value.
+          user="$(printf '%s' "${EGO_USER}" | tr -d '[:space:]')"
+          password="${EGO_PASSWORD#"${EGO_PASSWORD%%[![:space:]]*}"}"
+          password="${password%"${password##*[![:space:]]}"}"
+
+          if [ "${#user}" -ne "${#EGO_USER}" ]; then
+            echo "Note: stripped whitespace from EGO_USER."
+          fi
+          if [ "${#password}" -ne "${#EGO_PASSWORD}" ]; then
+            echo "Note: stripped whitespace from EGO_PASSWORD."
+          fi
+
+          if [ -z "${password}" ]; then
+            echo "EGO_PASSWORD is empty after trimming." >&2
+            exit 1
+          fi
+
           # The password is piped in rather than passed as an option: an option
-          # would expose it in the process list, and an environment variable
-          # alone would expose it to every later step.
-          printf '%s' "${EGO_PASSWORD}" | gnome-extensions upload \
-            --user "${EGO_USER}" \
+          # would expose it in the runner's process list, and it is scoped to
+          # this single step rather than the whole job.
+          if printf '%s' "${password}" | gnome-extensions upload \
+            --user "${user}" \
             --password-file - \
             --accept-tos \
-            "${RELEASE_ASSET}"
+            "${RELEASE_ASSET}"; then
+            echo "Submitted ${RELEASE_ASSET} for review."
+            exit 0
+          fi
+
+          cat >&2 <<'HINT'
+
+          The upload was rejected. Things to check, in order:
+
+            1. EGO_USER must be the extensions.gnome.org *username*, not the
+               e-mail address the account signs in with elsewhere. It is shown
+               at https://extensions.gnome.org/accounts/profile/
+            2. EGO_PASSWORD must be that account's current password. GNOME
+               issues no scoped upload tokens, so it is the login password.
+            3. Confirm the credentials work by signing in at
+               https://extensions.gnome.org/accounts/login/
+
+          The GitHub Release above is already published; re-run this workflow
+          from the Actions tab once the secrets are corrected.
+          HINT
+          exit 1

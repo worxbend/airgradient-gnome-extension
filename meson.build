@@ -1,6 +1,7 @@
 project(
     'airgradient-gnome-extension',
-    version: '1.1.0',
+    # No version here on purpose: the git tag is the single source of truth, and
+    # scripts/pack.sh stamps it into metadata.json at build time.
     meson_version: '>=1.3.0',
 )
 

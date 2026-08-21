@@ -1,6 +1,5 @@
 {
   "name": "airgradient-gnome-extension",
-  "version": "1.1.0",
   "description": "GNOME Shell 50+ panel extension for AirGradient sensors.",
   "type": "module",
   "private": true,
@@ -14,7 +13,8 @@
     "pack": "./scripts/pack.sh",
     "prefs": "gnome-extensions prefs airgradient@worxbend.dev",
     "smoke": "node tests/sensors-smoke.mjs && node tests/config-smoke.mjs && node tests/presentation-smoke.mjs",
-    "typecheck": "tsc --project jsconfig.json"
+    "typecheck": "tsc --project jsconfig.json",
+    "validate": "./scripts/validate.sh"
   },
   "devDependencies": {
     "@eslint/js": "latest",

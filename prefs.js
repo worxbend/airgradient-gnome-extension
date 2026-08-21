@@ -1,16 +1,24 @@
+// libadwaita preferences window.
+//
+// This runs in the separate gnome-shell-extension-prefs process, so no St,
+// Clutter, or Shell APIs exist here and nothing is shared in memory with
+// extension.js. Settings are handed over by writing the airgradient-desktop
+// config file; the running extension notices through desktopConfigMonitor.js.
 import Adw from "gi://Adw";
 import Gtk from "gi://Gtk";
 
 import { ExtensionPreferences } from "resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js";
 
 import {
-    MAX as MAX_REFRESH_INTERVAL_SECS,
-    MIN as MIN_REFRESH_INTERVAL_SECS,
-    getConfigPath,
+    MAX_REFRESH_INTERVAL_SECS,
+    MIN_REFRESH_INTERVAL_SECS,
     normalizeServerUrl,
+} from "./desktopConfig.js";
+import {
+    getConfigPath,
     readDesktopConfig,
     writeDesktopConfig,
-} from "./desktopConfig.js";
+} from "./desktopConfigStore.js";
 
 function boolText(value) {
     return value ? "enabled" : "disabled";
@@ -34,8 +42,6 @@ export default class AirGradientPreferences extends ExtensionPreferences {
         const urlRow = new Adw.EntryRow({
             title: "Local-server Base URL",
         });
-        urlRow.text = config.server_url ?? "";
-
         const refreshRow = new Adw.SpinRow({
             title: "Refresh Interval",
             subtitle: "Seconds between automatic measurement updates.",
@@ -48,21 +54,24 @@ export default class AirGradientPreferences extends ExtensionPreferences {
             digits: 0,
             numeric: true,
         });
-        refreshRow.value = config.refresh_interval_secs;
-
         const notificationsRow = new Adw.SwitchRow({
             title: "Air Quality Notifications",
             subtitle:
                 "Notify when CO2, AQI, particles, VOC, NOx, or humidity need attention.",
         });
-        notificationsRow.active = config.notifications_enabled;
-
         const startMinimizedRow = new Adw.SwitchRow({
             title: "Start Minimized",
             subtitle:
                 "Kept for compatibility with Air Monitor; GNOME Shell extensions always run in the shell.",
         });
-        startMinimizedRow.active = config.start_minimized;
+        // Every row is filled from the same place, so a save, a reload, and the
+        // initial population can never drift apart.
+        const applyConfigToRows = () => {
+            urlRow.text = config.server_url ?? "";
+            refreshRow.value = config.refresh_interval_secs;
+            notificationsRow.active = config.notifications_enabled;
+            startMinimizedRow.active = config.start_minimized;
+        };
 
         deviceGroup.add(urlRow);
         deviceGroup.add(refreshRow);
@@ -109,10 +118,7 @@ export default class AirGradientPreferences extends ExtensionPreferences {
                     notifications_enabled: notificationsRow.active,
                     start_minimized: startMinimizedRow.active,
                 });
-                urlRow.text = config.server_url ?? "";
-                refreshRow.value = config.refresh_interval_secs;
-                notificationsRow.active = config.notifications_enabled;
-                startMinimizedRow.active = config.start_minimized;
+                applyConfigToRows();
                 statusRow.subtitle = `Saved. ${this._configSummary(config)}`;
             } catch (error) {
                 statusRow.subtitle = `Failed to save: ${error.message ?? String(error)}`;
@@ -135,10 +141,7 @@ export default class AirGradientPreferences extends ExtensionPreferences {
         reloadRow.activatable_widget = reloadButton;
         const reload = () => {
             config = readDesktopConfig();
-            urlRow.text = config.server_url ?? "";
-            refreshRow.value = config.refresh_interval_secs;
-            notificationsRow.active = config.notifications_enabled;
-            startMinimizedRow.active = config.start_minimized;
+            applyConfigToRows();
             statusRow.subtitle = `Reloaded. ${this._configSummary(config)}`;
         };
         reloadButton.connect("clicked", reload);
@@ -147,6 +150,8 @@ export default class AirGradientPreferences extends ExtensionPreferences {
         statusGroup.add(statusRow);
         statusGroup.add(saveRow);
         statusGroup.add(reloadRow);
+
+        applyConfigToRows();
 
         page.add(deviceGroup);
         page.add(statusGroup);

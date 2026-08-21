@@ -1,5 +1,12 @@
-// Extension composition root. This class wires pure domain modules to GNOME
-// Shell adapters and owns only lifecycle orchestration.
+// Composition root for the AirGradient panel extension.
+//
+// GNOME Shell loads this file and calls enable()/disable(). Everything below
+// wires the framework-free domain modules (sensors, alerts, presentation) to
+// the GNOME adapters (HTTP, config file, popup) and owns nothing but lifecycle:
+// timers, the refresh flow, config reloads, and alert dispatch.
+//
+// GNOME's rule for extensions is that disable() must leave no trace — every
+// timer, signal, and widget created here is undone in destroy().
 import GLib from "gi://GLib";
 import GObject from "gi://GObject";
 
@@ -10,43 +17,39 @@ import * as PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
 import { AirGradientHttpClient } from "./airgradientHttpClient.js";
 import { AirGradientPopup, PanelStatusIcon } from "./airgradientPopup.js";
 import { AlertMonitor } from "./airgradientAlerts.js";
-import {
-    DEFAULT_REFRESH_INTERVAL_SECS,
-    MIN,
-    readDesktopConfig,
-} from "./desktopConfig.js";
+import { StatusColor, overallStatus } from "./airgradientSensors.js";
+import { configsEqual } from "./desktopConfig.js";
+import { readDesktopConfig } from "./desktopConfigStore.js";
 import { DesktopConfigMonitor } from "./desktopConfigMonitor.js";
 
 function currentTimeLabel() {
     return GLib.DateTime.new_now_local().format("%H:%M:%S");
 }
 
-function configsEqual(left, right) {
-    return (
-        left.server_url === right.server_url &&
-        left.refresh_interval_secs === right.refresh_interval_secs &&
-        left.notifications_enabled === right.notifications_enabled &&
-        left.start_minimized === right.start_minimized
-    );
-}
-
 const AirGradientIndicator = GObject.registerClass(
+    // An explicit GTypeName keeps the registration predictable. GTypes are
+    // process-global, so leaving GJS to derive one makes a fork or a
+    // side-by-side development copy collide and fail to load.
+    { GTypeName: "AirGradientMonitorIndicator" },
     class AirGradientIndicator extends PanelMenu.Button {
-        _init(extension) {
-            super._init(0.0, extension.metadata.name, false);
+        constructor(extension) {
+            super(0.0, extension.metadata.name, false);
 
             this._extension = extension;
             this._config = readDesktopConfig();
             this._currentSnapshot = null;
             this._refreshTimerId = 0;
-            this._cancellable = null;
-            this._refreshInFlight = false;
+
+            // The one in-flight fetch, as `{ id, cancellable }`, or null when
+            // idle. Holding it in a single field means there is exactly one
+            // place to keep consistent when a request starts or finishes.
+            this._pendingRequest = null;
             this._requestSerial = 0;
-            this._activeRequestId = 0;
+
             this._alerts = new AlertMonitor(this._config.notifications_enabled);
             this._client = new AirGradientHttpClient(extension.metadata);
             this._configMonitor = new DesktopConfigMonitor(() =>
-                this._handleConfigChanged(),
+                this._reloadConfigAndRefresh(),
             );
 
             this._panelIcon = new PanelStatusIcon();
@@ -54,7 +57,7 @@ const AirGradientIndicator = GObject.registerClass(
             this._popup = new AirGradientPopup({
                 menu: this.menu,
                 onOpenSettings: () => this._extension.openPreferences(),
-                onRefresh: () => this._refresh({ reloadConfig: true }),
+                onRefresh: () => this._reloadConfigAndRefresh(),
             });
 
             this._configMonitor.start();
@@ -64,7 +67,7 @@ const AirGradientIndicator = GObject.registerClass(
 
         destroy() {
             this._clearRefreshTimer();
-            this._cancelActiveRequest();
+            this._cancelPendingRequest();
             this._configMonitor.stop();
             this._client.destroy();
             this._popup.destroy();
@@ -72,11 +75,17 @@ const AirGradientIndicator = GObject.registerClass(
             super.destroy();
         }
 
-        _handleConfigChanged() {
+        /**
+         * Re-reads the shared config file and fetches immediately. Used both by
+         * the file monitor and by the popup's "Refresh now" action, so a manual
+         * refresh always picks up a URL just saved in the preferences window.
+         */
+        _reloadConfigAndRefresh() {
             if (this._reloadConfig()) this._restartRefreshTimer();
             this._refresh();
         }
 
+        /** @returns {boolean} whether any setting actually changed. */
         _reloadConfig() {
             const nextConfig = readDesktopConfig();
             const changed = !configsEqual(nextConfig, this._config);
@@ -90,9 +99,11 @@ const AirGradientIndicator = GObject.registerClass(
             this._clearRefreshTimer();
             if (!this._config.server_url) return;
 
+            // The interval was already clamped to a sane range by
+            // normalizeRefreshInterval when the config was read.
             this._refreshTimerId = GLib.timeout_add_seconds(
                 GLib.PRIORITY_DEFAULT,
-                this._refreshIntervalSeconds(),
+                this._config.refresh_interval_secs,
                 () => {
                     this._refresh();
                     return GLib.SOURCE_CONTINUE;
@@ -107,56 +118,46 @@ const AirGradientIndicator = GObject.registerClass(
             this._refreshTimerId = 0;
         }
 
-        _refreshIntervalSeconds() {
-            return Math.max(
-                MIN,
-                this._config.refresh_interval_secs ??
-                    DEFAULT_REFRESH_INTERVAL_SECS,
-            );
-        }
-
-        _refresh({ reloadConfig = false } = {}) {
-            if (reloadConfig && this._reloadConfig())
-                this._restartRefreshTimer();
-
+        _refresh() {
             if (!this._config.server_url) {
-                this._cancelActiveRequest();
+                this._cancelPendingRequest();
                 this._showUnavailable(
                     "Configure an AirGradient local-server URL.",
                 );
                 return;
             }
 
-            this._cancelActiveRequest();
-            this._refreshInFlight = true;
-            const requestId = ++this._requestSerial;
-            this._activeRequestId = requestId;
-            this._cancellable = this._client.createCancellable();
+            this._cancelPendingRequest();
+
+            // The serial lets a late reply from a superseded request be
+            // recognised and dropped, so a slow response can never overwrite a
+            // newer one.
+            const request = {
+                id: ++this._requestSerial,
+                cancellable: this._client.createCancellable(),
+            };
+            this._pendingRequest = request;
             this._popup.setStatus("Fetching measurements...");
 
             this._client.fetchCurrentMeasurements(
                 this._config.server_url,
-                this._cancellable,
+                request.cancellable,
                 (error, snapshot) =>
-                    this._handleFetchResult(requestId, error, snapshot),
+                    this._handleFetchResult(request.id, error, snapshot),
             );
         }
 
-        _cancelActiveRequest() {
-            if (!this._refreshInFlight) return;
+        _cancelPendingRequest() {
+            if (!this._pendingRequest) return;
 
-            this._client.cancel(this._cancellable);
-            this._cancellable = null;
-            this._refreshInFlight = false;
-            this._activeRequestId = 0;
+            this._pendingRequest.cancellable.cancel();
+            this._pendingRequest = null;
         }
 
         _handleFetchResult(requestId, error, snapshot) {
-            if (requestId !== this._activeRequestId) return;
+            if (requestId !== this._pendingRequest?.id) return;
 
-            this._refreshInFlight = false;
-            this._cancellable = null;
-            this._activeRequestId = 0;
+            this._pendingRequest = null;
 
             if (error) {
                 this._handleFetchError(error);
@@ -176,6 +177,7 @@ const AirGradientIndicator = GObject.registerClass(
                 snapshot,
                 updatedAt: currentTimeLabel(),
             });
+            this._panelIcon.update(overallStatus(snapshot));
 
             for (const alert of this._alerts.evaluate(snapshot))
                 this._sendAlert(alert);
@@ -191,6 +193,7 @@ const AirGradientIndicator = GObject.registerClass(
 
         _showUnavailable(message) {
             this._popup.updateUnavailable(message, this._config.server_url);
+            this._panelIcon.update(StatusColor.Gray);
         }
 
         _sendAlert(alert) {
@@ -206,6 +209,10 @@ export default class AirGradientExtension extends Extension {
     }
 
     disable() {
+        // Destroying the indicator removes it from the panel and, through its
+        // own destroy(), releases the timer, the pending request, and the file
+        // monitor. GNOME requires this to be complete: an extension may be
+        // disabled and re-enabled many times in one session (e.g. on lock).
         this._indicator?.destroy();
         this._indicator = null;
     }

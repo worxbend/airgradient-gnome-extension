@@ -22,7 +22,16 @@ permissions:
 jobs:
   release:
     name: Pack and publish release
-    runs-on: ubuntu-24.04
+    # Ubuntu 26.04 ships gnome-shell 50, which is what provides
+    # `gnome-extensions upload`; the command was added in GNOME Shell 49 and
+    # does not exist on the 24.04 image. This runner image is still in public
+    # preview, so if a release ever fails to find a runner, that is the reason.
+    runs-on: ubuntu-26.04
+
+    # Exposed at job level so the upload step's `if:` can see it - the secrets
+    # context is not available in a step-level condition.
+    env:
+      EGO_USER: ${{ secrets.EGO_USER }}
 
     steps:
       - name: Check out repository
@@ -47,9 +56,6 @@ jobs:
       - name: Run checks
         run: npm run check
 
-      - name: Pack extension
-        run: npm run pack
-
       - name: Resolve release tag
         id: release
         env:
@@ -72,6 +78,21 @@ jobs:
 
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
           echo "asset=dist/airgradient@worxbend.dev.shell-extension.zip" >> "${GITHUB_OUTPUT}"
+
+      - name: Pack extension
+        # The tag is the only source of the shipped version: pack.sh stamps it
+        # into metadata.json as `version-name` and validates it against the
+        # format extensions.gnome.org accepts.
+        env:
+          EXTENSION_VERSION: ${{ steps.release.outputs.tag }}
+        run: npm run pack
+
+      - name: Validate bundle with Shexli
+        # The static analyzer extensions.gnome.org recommends on its upload
+        # page. It applies the same review guidelines a human reviewer does, so
+        # a packaging or lifecycle mistake surfaces here rather than after days
+        # in the review queue.
+        run: npm run validate
 
       - name: Create tag for manual release
         if: github.event_name == 'workflow_dispatch'
@@ -111,3 +132,24 @@ jobs:
           else
             gh release create "${args[@]}"
           fi
+
+      - name: Upload to extensions.gnome.org
+        # Skipped automatically when the credentials are not configured, so a
+        # fork or a repository without the secrets still gets a GitHub Release.
+        #
+        # Uploading is not publishing: the new version enters the moderation
+        # queue and a human reviewer still has to approve it before anyone can
+        # install it from the website.
+        if: env.EGO_USER != '' && inputs.prerelease != true
+        env:
+          EGO_PASSWORD: ${{ secrets.EGO_PASSWORD }}
+          RELEASE_ASSET: ${{ steps.release.outputs.asset }}
+        run: |
+          # The password is piped in rather than passed as an option: an option
+          # would expose it in the process list, and an environment variable
+          # alone would expose it to every later step.
+          printf '%s' "${EGO_PASSWORD}" | gnome-extensions upload \
+            --user "${EGO_USER}" \
+            --password-file - \
+            --accept-tos \
+            "${RELEASE_ASSET}"

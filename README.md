@@ -174,27 +174,93 @@ npm run pack
 
 ## CI/CD
 
-GitHub Actions runs `npm run check` for branch pushes and pull requests.
+GitHub Actions runs `npm run check`, packs the bundle, and validates it with
+Shexli for branch pushes and pull requests.
 
 Releases are published by the `Release` workflow. Push a version tag:
 
 ```sh
-git tag v1.0.0
-git push origin v1.0.0
+git tag -a v1.2.0 -m "v1.2.0"
+git push origin v1.2.0
 ```
 
 Or run the workflow manually from GitHub Actions and provide a version such as
-`1.0.0` or `v1.0.0`. The workflow validates the extension, packs it, creates the
-tag for manual runs if needed, and uploads the extension zip to a GitHub Release.
+`1.2.0` or `v1.2.0`. In tag order, the workflow runs the checks, packs the
+bundle with the tag stamped in as `version-name`, validates it with Shexli,
+creates the tag for manual runs if needed, uploads the zip to a GitHub Release,
+and submits it to extensions.gnome.org.
+
+The release job runs on `ubuntu-26.04` because that image ships gnome-shell 50;
+`gnome-extensions upload` does not exist on the 24.04 image. That runner label
+is still in public preview, so if a release ever fails to find a runner, that is
+why.
 
 ### Publishing to extensions.gnome.org
 
-GNOME does not offer an official API for automated uploads, and every release
-still goes through manual review by GNOME staff regardless of how it's
-submitted. To publish a new version there, download the
-`airgradient@worxbend.dev.shell-extension.zip` asset from the GitHub Release
-and upload it by hand at https://extensions.gnome.org/upload/. This
-deliberately keeps GNOME account credentials out of CI.
+Publishing is automated. Tagging a release uploads the packed bundle to
+extensions.gnome.org through `gnome-extensions upload`, the official command
+added in GNOME Shell 49.
+
+Uploading is not publishing: the new version lands in the moderation queue and
+a GNOME reviewer still has to approve it before anyone can install it from the
+website. You are notified of the result by e-mail.
+
+The upload step needs two repository secrets, and is skipped entirely when they
+are absent - so a fork still gets a working GitHub Release:
+
+- `EGO_USER` - your extensions.gnome.org username
+- `EGO_PASSWORD` - that account's password
+
+GNOME issues no scoped upload tokens, so `EGO_PASSWORD` is full account access.
+The workflow pipes it to `--password-file -` on stdin rather than passing
+`--password`, which would expose it in the runner's process list. If you would
+rather not store it at all, delete the secrets and upload the release zip by
+hand at https://extensions.gnome.org/upload/.
+
+### Versioning
+
+The **git tag is the single source of truth**. Nothing in the repository
+records a version number:
+
+- `metadata.json` deliberately has no `version` field. extensions.gnome.org
+  assigns that itself, and the guidelines say it "SHOULD NOT be set by
+  extension developers".
+- `scripts/pack.sh` stamps the tag into `metadata.json` as `version-name` when
+  building, and restores the file afterwards so a local build never dirties the
+  working tree.
+- A build that is not sitting on a tag ships no `version-name` at all, because
+  an untagged development build should not claim to be a release.
+
+To cut a release, tag and push:
+
+```sh
+git tag -a v1.2.0 -m "v1.2.0"
+git push origin v1.2.0
+```
+
+`version-name` must match `/^(?!^[. ]+$)[a-zA-Z0-9 .]{1,16}$/` - letters,
+numbers, spaces and periods only. **Hyphens are not allowed**, so a prerelease
+tag such as `v1.2.0-rc1` is rejected by `pack.sh` with an explanatory message
+rather than being silently shipped unversioned.
+
+### Validating before release
+
+extensions.gnome.org recommends the [Shexli](https://pypi.org/project/shexli/)
+static analyzer, which applies the same review guidelines a human reviewer
+does. CI runs it on every push and on every release, and you can run it
+locally:
+
+```sh
+npm run pack
+npm run validate
+```
+
+The first run creates a Python virtual environment under `builddir/` and
+installs Shexli into it. It pins `tree-sitter` to the 0.25 series: Shexli 0.2.1
+does not constrain that dependency, and `tree-sitter` 0.26 is ABI-incompatible
+with the `tree-sitter-javascript` it ships with, so the pair segfaults partway
+through the analysis - nondeterministically, with no output, which reads as a
+clean result.
 
 Install the bundle for the current user:
 

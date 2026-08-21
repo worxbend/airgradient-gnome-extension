@@ -1,6 +1,7 @@
 // Presentation mapping for the Shell popup. The functions here transform domain
 // snapshots into simple view models, keeping St/Clutter widget code thin.
 import {
+    StatusColor,
     aqiStatusColor,
     co2StatusColor,
     formatMetricValue,
@@ -10,8 +11,8 @@ import {
     tvocStatusColor,
 } from "./airgradientSensors.js";
 
+// GNOME palette hues, one per StatusColor member.
 export const STATUS_COLORS = Object.freeze({
-    blue: "#3584e4",
     gray: "#9a9996",
     green: "#33d17a",
     maroon: "#a51d2d",
@@ -65,19 +66,13 @@ export const METRIC_DEFINITIONS = Object.freeze([
         name: "Temperature",
         unit: "C",
         key: "temperature",
-        lowerIsBetter: false,
     },
     {
         name: "Humidity",
         unit: "%",
         key: "humidity",
-        lowerIsBetter: false,
     },
 ]);
-
-export function endpointForServerUrl(serverUrl) {
-    return `${serverUrl.replace(/\/+$/u, "")}/measures/current`;
-}
 
 export function colorForStatus(status) {
     return STATUS_COLORS[status] ?? STATUS_COLORS.gray;
@@ -110,7 +105,7 @@ export function aqiDescription(value) {
 export function buildAqiViewModel(snapshot, previousSnapshot) {
     const value = snapshot?.aqi ?? null;
     const status = aqiStatusColor(value);
-    const trendView = trend(value, previousSnapshot?.aqi ?? null, "AQI", true);
+    const trendView = trend(value, previousSnapshot?.aqi ?? null, "AQI");
 
     return {
         color: colorForStatus(status),
@@ -129,14 +124,10 @@ export function buildMetricViewModel(definition, snapshot, previousSnapshot) {
 
     return {
         color: colorForStatus(status),
+        key: definition.key,
         name: definition.name,
         status,
-        trend: trend(
-            value,
-            previousSnapshot?.[definition.key] ?? null,
-            unit,
-            definition.lowerIsBetter ?? true,
-        ),
+        trend: trend(value, previousSnapshot?.[definition.key] ?? null, unit),
         unit,
         value: formatMetricValue(value),
     };
@@ -154,7 +145,13 @@ function metricUnit(snapshot, definition) {
     return definition.unit;
 }
 
+/**
+ * Metrics without a classifier (raw particle counts, temperature, humidity)
+ * have no agreed severity bands, so they render in the panel's own text colour
+ * rather than being coloured arbitrarily.
+ */
 function metricStatus(definition, value, unit) {
-    if (definition.classifyStatus) return definition.classifyStatus(value, unit);
-    return "gray";
+    if (definition.classifyStatus)
+        return definition.classifyStatus(value, unit);
+    return StatusColor.Gray;
 }

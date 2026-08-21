@@ -5,13 +5,17 @@ import St from "gi://St";
 
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 
+import { StatusColor } from "./airgradientSensors.js";
 import {
     buildAqiViewModel,
     buildMetricViewModels,
+    colorForStatus,
 } from "./airgradientPresentation.js";
 
-const INHERITED_VALUE_STATUSES = new Set(["gray", "unknown"]);
-
+/**
+ * The always-visible top-bar icon. Its tint is the only air-quality signal a
+ * user gets without opening the popup.
+ */
 export class PanelStatusIcon {
     constructor() {
         this.actor = new St.Icon({
@@ -19,11 +23,21 @@ export class PanelStatusIcon {
             style_class: "system-status-icon airgradient-panel-icon",
         });
     }
+
+    /** @param {string} status one of the {@link StatusColor} values. */
+    update(status) {
+        // Gray means "no usable reading"; clear the override so the icon falls
+        // back to the panel's own theme colour instead of looking washed out.
+        this.actor.style =
+            status === StatusColor.Gray
+                ? ""
+                : `color: ${colorForStatus(status)};`;
+    }
 }
 
 export class AirGradientPopup {
     constructor({ menu, onRefresh, onOpenSettings }) {
-        this._metricCards = [];
+        this._metricCardsByKey = new Map();
         this._build(menu, onRefresh, onOpenSettings);
     }
 
@@ -34,9 +48,8 @@ export class AirGradientPopup {
         this._footerLabel.text = serverUrl ?? "";
         this._updateAqi(buildAqiViewModel(snapshot, previousSnapshot));
 
-        const metricViews = buildMetricViewModels(snapshot, previousSnapshot);
-        for (const [index, view] of metricViews.entries())
-            this._metricCards[index].update(view);
+        for (const view of buildMetricViewModels(snapshot, previousSnapshot))
+            this._metricCardsByKey.get(view.key)?.update(view);
 
         this.setStatus("Latest measurements loaded.");
     }
@@ -67,7 +80,7 @@ export class AirGradientPopup {
 
     _buildHeader() {
         const header = new St.BoxLayout({
-            vertical: true,
+            orientation: Clutter.Orientation.VERTICAL,
             style_class: "airgradient-popup-header",
         });
 
@@ -97,46 +110,53 @@ export class AirGradientPopup {
         item.add_style_class_name("airgradient-dashboard-item");
 
         const dashboard = new St.BoxLayout({
-            vertical: true,
+            orientation: Clutter.Orientation.VERTICAL,
             style_class: "airgradient-dashboard",
             x_expand: true,
         });
-        const metricViews = buildMetricViewModels(null, null);
-        const cards = metricViews.map((view) => new MetricGaugeCard(view));
-        const cardByName = new Map(cards.map((card) => [card.name, card]));
+        // Cards are keyed by the stable metric key, never by the display name:
+        // a renamed or translated label must not be able to break the layout.
+        const cardsByKey = new Map(
+            buildMetricViewModels(null, null).map((view) => [
+                view.key,
+                new MetricGaugeCard(view),
+            ]),
+        );
         const topRow = new St.BoxLayout({
             style_class: "airgradient-dashboard-top-row",
             x_expand: true,
         });
         const climateColumn = new St.BoxLayout({
-            vertical: true,
+            orientation: Clutter.Orientation.VERTICAL,
             style_class: "airgradient-climate-column",
             x_expand: true,
         });
 
-        climateColumn.add_child(cardByName.get("Temperature").actor);
-        climateColumn.add_child(cardByName.get("Humidity").actor);
+        this._addCards(climateColumn, [
+            cardsByKey.get("temperature"),
+            cardsByKey.get("humidity"),
+        ]);
         topRow.add_child(this._buildAqiCard());
         topRow.add_child(climateColumn);
 
         dashboard.add_child(topRow);
         dashboard.add_child(
             this._buildCardRow([
-                cardByName.get("CO2"),
-                cardByName.get("TVOC"),
-                cardByName.get("NOx"),
+                cardsByKey.get("co2"),
+                cardsByKey.get("tvoc"),
+                cardsByKey.get("nox"),
             ]),
         );
         dashboard.add_child(
             this._buildCardRow([
-                cardByName.get("PM0.3 Count"),
-                cardByName.get("PM1.0"),
-                cardByName.get("PM2.5"),
-                cardByName.get("PM10"),
+                cardsByKey.get("pm003Count"),
+                cardsByKey.get("pm1"),
+                cardsByKey.get("pm25"),
+                cardsByKey.get("pm10"),
             ]),
         );
 
-        this._metricCards = cards;
+        this._metricCardsByKey = cardsByKey;
         item.add_child(dashboard);
 
         return item;
@@ -144,7 +164,7 @@ export class AirGradientPopup {
 
     _buildAqiCard() {
         const card = new St.BoxLayout({
-            vertical: true,
+            orientation: Clutter.Orientation.VERTICAL,
             style_class: "airgradient-primary-card",
             x_expand: true,
         });
@@ -173,6 +193,7 @@ export class AirGradientPopup {
         top.add_child(this._aqiValueLabel);
         top.add_child(this._aqiLevelLabel);
         card.add_child(top);
+        card.add_child(this._aqiDescriptionLabel);
         card.add_child(this._aqiTrendLabel);
 
         return card;
@@ -184,9 +205,15 @@ export class AirGradientPopup {
             x_expand: true,
         });
 
-        for (const card of cards) if (card) row.add_child(card.actor);
+        this._addCards(row, cards);
 
         return row;
+    }
+
+    // Tolerates a missing card so a future metric-definition edit degrades to
+    // an empty slot rather than tearing down the whole menu at construction.
+    _addCards(container, cards) {
+        for (const card of cards) if (card) container.add_child(card.actor);
     }
 
     _buildStatusItem() {
@@ -228,9 +255,9 @@ export class AirGradientPopup {
 
 class MetricGaugeCard {
     constructor(initialView) {
-        this.name = initialView.name;
+        this.key = initialView.key;
         this.actor = new St.BoxLayout({
-            vertical: true,
+            orientation: Clutter.Orientation.VERTICAL,
             style_class: "airgradient-metric-card",
             x_expand: true,
         });
@@ -275,7 +302,6 @@ class MetricGaugeCard {
     }
 
     update(view) {
-        this.name = view.name;
         this._nameLabel.text = view.name;
         this._valueLabel.text = view.value;
         this._valueLabel.style = valueColorStyle(view);
@@ -289,6 +315,6 @@ function applyTrend(label, trendView) {
 }
 
 function valueColorStyle(view) {
-    if (INHERITED_VALUE_STATUSES.has(view.status)) return "";
+    if (view.status === StatusColor.Gray) return "";
     return view.color ? `color: ${view.color};` : "";
 }

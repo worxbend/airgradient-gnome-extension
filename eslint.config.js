@@ -4,6 +4,7 @@ const gjsGlobals = {
     console: "readonly",
     globalThis: "readonly",
     TextDecoder: "readonly",
+    TextEncoder: "readonly",
 };
 
 export default [

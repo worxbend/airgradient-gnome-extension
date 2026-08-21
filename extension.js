@@ -7,6 +7,7 @@
 //
 // GNOME's rule for extensions is that disable() must leave no trace — every
 // timer, signal, and widget created here is undone in destroy().
+import Gio from "gi://Gio";
 import GLib from "gi://GLib";
 import GObject from "gi://GObject";
 
@@ -18,7 +19,7 @@ import { AirGradientHttpClient } from "./airgradientHttpClient.js";
 import { AirGradientPopup, PanelStatusIcon } from "./airgradientPopup.js";
 import { AlertMonitor } from "./airgradientAlerts.js";
 import { StatusColor, overallStatus } from "./airgradientSensors.js";
-import { configsEqual } from "./desktopConfig.js";
+import { configsEqual, defaultConfig } from "./desktopConfig.js";
 import { readDesktopConfig } from "./desktopConfigStore.js";
 import { DesktopConfigMonitor } from "./desktopConfigMonitor.js";
 
@@ -36,7 +37,13 @@ const AirGradientIndicator = GObject.registerClass(
             super(0.0, extension.metadata.name, false);
 
             this._extension = extension;
-            this._config = readDesktopConfig();
+
+            // The real config arrives asynchronously a moment later. Starting
+            // from defaults keeps the constructor free of blocking file IO,
+            // which on the Shell's main loop would freeze the whole desktop
+            // for as long as the disk takes to answer.
+            this._config = defaultConfig();
+            this._configCancellable = new Gio.Cancellable();
             this._currentSnapshot = null;
             this._refreshTimerId = 0;
 
@@ -49,7 +56,7 @@ const AirGradientIndicator = GObject.registerClass(
             this._alerts = new AlertMonitor(this._config.notifications_enabled);
             this._client = new AirGradientHttpClient(extension.metadata);
             this._configMonitor = new DesktopConfigMonitor(() =>
-                this._reloadConfigAndRefresh(),
+                this._loadConfigAndRefresh(),
             );
 
             this._panelIcon = new PanelStatusIcon();
@@ -57,15 +64,17 @@ const AirGradientIndicator = GObject.registerClass(
             this._popup = new AirGradientPopup({
                 menu: this.menu,
                 onOpenSettings: () => this._extension.openPreferences(),
-                onRefresh: () => this._reloadConfigAndRefresh(),
+                onRefresh: () => this._loadConfigAndRefresh(),
             });
 
             this._configMonitor.start();
-            this._restartRefreshTimer();
-            this._refresh();
+            this._loadConfigAndRefresh();
         }
 
         destroy() {
+            // Abandons any config read still in flight, so its continuation
+            // returns before touching widgets that are about to go away.
+            this._configCancellable.cancel();
             this._clearRefreshTimer();
             this._cancelPendingRequest();
             this._configMonitor.stop();
@@ -76,18 +85,37 @@ const AirGradientIndicator = GObject.registerClass(
         }
 
         /**
-         * Re-reads the shared config file and fetches immediately. Used both by
-         * the file monitor and by the popup's "Refresh now" action, so a manual
-         * refresh always picks up a URL just saved in the preferences window.
+         * Re-reads the shared config file and fetches immediately. Used at
+         * startup, by the file monitor, and by the popup's "Refresh now"
+         * action, so a manual refresh always picks up a URL just saved in the
+         * preferences window.
+         *
+         * Errors are swallowed rather than thrown: this is called from the
+         * constructor and from Clutter signal handlers, neither of which can
+         * await a rejection, and readDesktopConfig already falls back to
+         * defaults for everything except deliberate cancellation.
          */
-        _reloadConfigAndRefresh() {
-            if (this._reloadConfig()) this._restartRefreshTimer();
-            this._refresh();
+        _loadConfigAndRefresh() {
+            this._reloadConfig()
+                .then((changed) => {
+                    // The read may have completed in the window between
+                    // destroy() cancelling and this continuation running, in
+                    // which case starting a timer or a fetch here would
+                    // outlive the extension - exactly the leak disable() is
+                    // supposed to prevent.
+                    if (this._configCancellable.is_cancelled()) return;
+
+                    if (changed) this._restartRefreshTimer();
+                    this._refresh();
+                })
+                .catch(() => {
+                    // Cancelled because the extension is being disabled.
+                });
         }
 
-        /** @returns {boolean} whether any setting actually changed. */
-        _reloadConfig() {
-            const nextConfig = readDesktopConfig();
+        /** @returns {Promise<boolean>} whether any setting actually changed. */
+        async _reloadConfig() {
+            const nextConfig = await readDesktopConfig(this._configCancellable);
             const changed = !configsEqual(nextConfig, this._config);
 
             this._config = nextConfig;

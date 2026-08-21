@@ -25,8 +25,11 @@ function boolText(value) {
 }
 
 export default class AirGradientPreferences extends ExtensionPreferences {
-    fillPreferencesWindow(window) {
-        let config = readDesktopConfig();
+    async fillPreferencesWindow(window) {
+        // The preferences process may block on IO far less harmfully than the
+        // Shell can, but the store is async either way and awaiting here keeps
+        // one implementation instead of two.
+        let config = await readDesktopConfig();
 
         const page = new Adw.PreferencesPage({
             title: "AirGradient",
@@ -101,7 +104,11 @@ export default class AirGradientPreferences extends ExtensionPreferences {
         saveRow.add_suffix(saveButton);
         saveRow.activatable_widget = saveButton;
 
-        const save = () => {
+        const reportFailure = (error) => {
+            statusRow.subtitle = `Failed: ${error.message ?? String(error)}`;
+        };
+
+        const save = async () => {
             const rawUrl = urlRow.text.trim();
             const serverUrl = normalizeServerUrl(rawUrl);
 
@@ -112,7 +119,7 @@ export default class AirGradientPreferences extends ExtensionPreferences {
             }
 
             try {
-                config = writeDesktopConfig({
+                config = await writeDesktopConfig({
                     server_url: serverUrl,
                     refresh_interval_secs: Math.round(refreshRow.value),
                     notifications_enabled: notificationsRow.active,
@@ -125,8 +132,13 @@ export default class AirGradientPreferences extends ExtensionPreferences {
             }
         };
 
-        saveButton.connect("clicked", save);
-        saveRow.connect("activated", save);
+        // GTK signal handlers cannot await, and a rejected promise handed to
+        // one would fail silently, so the failure is routed to the status row
+        // the user is already looking at.
+        const runSave = () => void save().catch(reportFailure);
+
+        saveButton.connect("clicked", runSave);
+        saveRow.connect("activated", runSave);
 
         const reloadRow = new Adw.ActionRow({
             title: "Reload From Disk",
@@ -139,13 +151,15 @@ export default class AirGradientPreferences extends ExtensionPreferences {
         });
         reloadRow.add_suffix(reloadButton);
         reloadRow.activatable_widget = reloadButton;
-        const reload = () => {
-            config = readDesktopConfig();
+        const reload = async () => {
+            config = await readDesktopConfig();
             applyConfigToRows();
             statusRow.subtitle = `Reloaded. ${this._configSummary(config)}`;
         };
-        reloadButton.connect("clicked", reload);
-        reloadRow.connect("activated", reload);
+        const runReload = () => void reload().catch(reportFailure);
+
+        reloadButton.connect("clicked", runReload);
+        reloadRow.connect("activated", runReload);
 
         statusGroup.add(statusRow);
         statusGroup.add(saveRow);

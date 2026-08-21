@@ -41,7 +41,32 @@ export class AirGradientPopup {
         this._build(menu, onRefresh, onOpenSettings);
     }
 
-    destroy() {}
+    /**
+     * Releases every widget this class created.
+     *
+     * The menu items themselves belong to the PopupMenu and are torn down with
+     * it, but the labels and cards held here are extra references that would
+     * otherwise keep dead actors alive after the extension is disabled — the
+     * leak reviewers look for. Dropping them to null also turns any stray use
+     * after teardown into an immediate, obvious error instead of drawing into
+     * a destroyed actor.
+     */
+    destroy() {
+        for (const card of this._metricCardsByKey.values()) card.destroy();
+        this._metricCardsByKey.clear();
+
+        this._headerBox?.destroy();
+
+        this._headerBox = null;
+        this._titleLabel = null;
+        this._subtitleLabel = null;
+        this._statusLabel = null;
+        this._footerLabel = null;
+        this._aqiValueLabel = null;
+        this._aqiLevelLabel = null;
+        this._aqiDescriptionLabel = null;
+        this._aqiTrendLabel = null;
+    }
 
     updateSnapshot({ serverUrl, snapshot, previousSnapshot, updatedAt }) {
         this._subtitleLabel.text = `Updated ${updatedAt}`;
@@ -79,7 +104,7 @@ export class AirGradientPopup {
     }
 
     _buildHeader() {
-        const header = new St.BoxLayout({
+        this._headerBox = new St.BoxLayout({
             orientation: Clutter.Orientation.VERTICAL,
             style_class: "airgradient-popup-header",
         });
@@ -93,9 +118,9 @@ export class AirGradientPopup {
             style_class: "airgradient-popup-subtitle",
         });
 
-        header.add_child(this._titleLabel);
-        header.add_child(this._subtitleLabel);
-        return header;
+        this._headerBox.add_child(this._titleLabel);
+        this._headerBox.add_child(this._subtitleLabel);
+        return this._headerBox;
     }
 
     _buildStaticItem() {
@@ -299,6 +324,24 @@ class MetricGaugeCard {
         this.actor.add_child(this._trendLabel);
 
         this.update(initialView);
+    }
+
+    /** Releases this card's labels and the box that holds them. */
+    destroy() {
+        // Children first, then the container: destroying an actor already
+        // disposes its children, but naming each one keeps the ownership
+        // explicit rather than implied by the widget tree.
+        this._nameLabel?.destroy();
+        this._valueLabel?.destroy();
+        this._unitLabel?.destroy();
+        this._trendLabel?.destroy();
+        this.actor?.destroy();
+
+        this.actor = null;
+        this._nameLabel = null;
+        this._valueLabel = null;
+        this._unitLabel = null;
+        this._trendLabel = null;
     }
 
     update(view) {

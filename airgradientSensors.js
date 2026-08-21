@@ -30,11 +30,20 @@ export function parseAirMeasurements(raw) {
         ["noxIndex", "nox_index"],
     );
 
-    const { value: tvoc, unit: tvocUnit } = extractUnitTaggedValue(
-        payload,
-        ["tvoc", "tvoc_ppb", "tvoc_ppm", "voc"],
-        ["tvocIndex", "tvoc_index"],
-    );
+    // A `tvoc_ppm` key is parts-per-*million*; the threshold bands below are
+    // all parts-per-billion, so scale it before anything else sees the value.
+    // Without this, 0.8 ppm (= 800 ppb, a critical level) renders as "0.8 ppb"
+    // in green with no alert. Resolved ahead of the generic lookup so the
+    // ppm key can never be picked up and mislabelled as ppb.
+    const tvocPpm = extractMeasurementValue(payload, ["tvoc_ppm"]);
+    const { value: tvoc, unit: tvocUnit } =
+        tvocPpm === null
+            ? extractUnitTaggedValue(
+                  payload,
+                  ["tvoc", "tvoc_ppb", "voc"],
+                  ["tvocIndex", "tvoc_index"],
+              )
+            : { value: tvocPpm * 1000, unit: "ppb" };
 
     const pm25 = extractMeasurementValue(payload, [
         "pm02",
@@ -115,9 +124,10 @@ export function pm25StatusColor(value) {
 // guidance. Index bands for TVOC follow AirGradient's published VOC Index
 // bands (baseline 100; 101-199 slight, 200-249 moderate, 250-349 significant,
 // 350-500 severe increase): https://www.airgradient.com/blog/explaining-voc-tvoc-and-voc-index/
-// NOx Index has no published severity bands (Sensirion only documents a
-// baseline of ~1), so the index cutoffs below are a conservative estimate
-// scaled down from the ppb bands to reflect that much lower baseline.
+// NOx Index has no published severity bands. Sensirion documents a baseline of
+// ~1 that ticks into single digits during normal indoor activity, so the green
+// band runs to 20; above that the index cutoffs reuse the ppb bands, which
+// keeps them aligned with classifyNoxAlert in airgradientAlerts.js.
 export function tvocStatusColor(value, unit = "ppb") {
     const number = asFiniteNumber(value);
     if (number === null) return StatusColor.Gray;
@@ -140,7 +150,7 @@ export function noxStatusColor(value, unit = "ppb") {
     if (number === null) return StatusColor.Gray;
 
     if (unit === "index") {
-        if (number < 2) return StatusColor.Green;
+        if (number < 20) return StatusColor.Green;
         if (number < 50) return StatusColor.Yellow;
         if (number < 200) return StatusColor.Orange;
         return StatusColor.Red;
@@ -191,55 +201,31 @@ export function formatMetricValue(value) {
     return number.toFixed(1);
 }
 
-export function trend(current, previous, unit = "", lowerIsBetter = true) {
+/**
+ * Describes how a reading moved since the previous one, as a short label such
+ * as `"↑ +12 ppm"`. Returns an object rather than a bare string so the popup's
+ * call sites stay stable if a trend ever needs more than text.
+ *
+ * The label is deliberately direction-only, not good/bad: whether a rise is an
+ * improvement depends on the metric, and severity is already carried by the
+ * status colour on the value itself.
+ */
+export function trend(current, previous, unit = "") {
     const currentNumber = asFiniteNumber(current);
-    if (currentNumber === null) {
-        return {
-            label: "No reading",
-            context: "from last reading",
-            className: "trend-neutral",
-            direction: "none",
-            delta: null,
-            improves: false,
-        };
-    }
+    if (currentNumber === null) return { label: "No reading" };
 
     const previousNumber = asFiniteNumber(previous);
-    if (previousNumber === null) {
-        return {
-            label: "No previous reading",
-            context: "from last reading",
-            className: "trend-neutral",
-            direction: "none",
-            delta: null,
-            improves: false,
-        };
-    }
+    if (previousNumber === null) return { label: "No previous reading" };
 
     const delta = currentNumber - previousNumber;
-    if (Math.abs(delta) < 0.05) {
-        return {
-            label: withUnit("→ 0", unit),
-            context: "from last reading",
-            className: "trend-neutral",
-            direction: "flat",
-            delta,
-            improves: false,
-        };
-    }
 
-    const improves = lowerIsBetter ? delta < 0 : delta > 0;
+    // Below the rounding resolution of formatDelta, so "+0.0" would be a lie.
+    if (Math.abs(delta) < 0.05) return { label: withUnit("→ 0", unit) };
+
     const arrow = delta > 0 ? "↑" : "↓";
     const sign = delta > 0 ? "+" : "";
 
-    return {
-        label: withUnit(`${arrow} ${sign}${formatDelta(delta)}`, unit),
-        context: "from last reading",
-        className: improves ? "trend-improved" : "trend-worse",
-        direction: delta > 0 ? "up" : "down",
-        delta,
-        improves,
-    };
+    return { label: withUnit(`${arrow} ${sign}${formatDelta(delta)}`, unit) };
 }
 
 function normalizePayload(raw) {
@@ -250,19 +236,12 @@ function normalizePayload(raw) {
 }
 
 function extractMeasurementValue(raw, candidates) {
+    // `findNestedKey` already checks the node it is handed, under both the
+    // given key and its lowercase form, before recursing — so trying the
+    // direct/lowercase lookups here first would repeat work in the same order.
     for (const name of candidates) {
-        const direct = directKeyValue(raw, name);
-        if (direct !== null) return direct;
-
-        const lower = name.toLowerCase();
-        const lowerDirect = directKeyValue(raw, lower);
-        if (lowerDirect !== null) return lowerDirect;
-
-        const nested = findNestedKey(raw, name);
-        if (nested !== null) return nested;
-
-        const lowerNested = findNestedKey(raw, lower);
-        if (lowerNested !== null) return lowerNested;
+        const found = findNestedKey(raw, name);
+        if (found !== null) return found;
     }
 
     return null;

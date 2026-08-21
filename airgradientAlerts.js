@@ -9,8 +9,17 @@ export const AlertSeverity = Object.freeze({
     Critical: "critical",
 });
 
+// How long one still-active alert stays quiet before repeating itself. This is
+// a "stop nagging about an ongoing condition" throttle, not a global rate
+// limit: it is cleared as soon as the condition clears (see _evaluatePolicy).
 const ALERT_COOLDOWN_MS = 20 * 60 * 1000;
+
+// A single bad reading is usually a sensor spike, so a condition must hold for
+// two polls before it is worth interrupting the user.
 const ALERT_CONSECUTIVE_READINGS = 2;
+
+// ~90 seconds of silence at the default 30-second poll interval.
+const OFFLINE_AFTER_FAILED_FETCHES = 3;
 
 const ALERT_SEVERITY_ORDER = {
     notice: 0,
@@ -172,33 +181,42 @@ export class AlertMonitor {
         this.fetchFailures = 0;
     }
 
+    /**
+     * Feeds one fresh snapshot through every alert policy and returns the
+     * notifications that should be shown right now (usually none).
+     *
+     * `now` is injectable so cooldown and escalation rules can be tested
+     * without waiting twenty real minutes.
+     */
     evaluate(snapshot, now = Date.now()) {
-        return this.evaluateAt(snapshot, now);
-    }
-
-    evaluateAt(snapshot, now = Date.now()) {
         if (!this.enabled) return [];
 
         const timestamp = toTimestamp(now);
+
+        // A successful poll means the device is back; forget the offline state
+        // so a later outage can alert again instead of being swallowed by the
+        // previous outage's cooldown.
         this.fetchFailures = 0;
+        this.activeSeverity.delete(ALERT_KIND.deviceOffline);
+        this.lastSent.delete(ALERT_KIND.deviceOffline);
 
         return ALERT_POLICIES.flatMap((policy) =>
             this._evaluatePolicy(policy, snapshot, timestamp),
         );
     }
 
+    /**
+     * Records a failed fetch and returns an "unreachable" alert once the
+     * failures have piled up, or `null` while the device may just be slow.
+     */
     recordFetchError(error, now = Date.now()) {
-        return this.recordFetchErrorAt(error, now);
-    }
-
-    recordFetchErrorAt(error, now = Date.now()) {
         if (!this.enabled) return null;
 
         this.fetchFailures = Math.min(
             this.fetchFailures + 1,
             Number.MAX_SAFE_INTEGER,
         );
-        if (this.fetchFailures < 3) return null;
+        if (this.fetchFailures < OFFLINE_AFTER_FAILED_FETCHES) return null;
 
         return this._makeAlert(
             ALERT_KIND.deviceOffline,
@@ -213,8 +231,14 @@ export class AlertMonitor {
         const unit = policy.unit?.(snapshot);
         const severity = policy.classify(policy.value(snapshot), unit);
         if (severity === null) {
+            // The condition cleared. Drop the cooldown along with the rest of
+            // the state: otherwise a recovery makes escalation impossible
+            // (there is no active severity left to escalate from) while the
+            // stale cooldown keeps suppressing, so a hazardous spike minutes
+            // later produces no notification at all.
             this.consecutive.delete(policy.kind);
             this.activeSeverity.delete(policy.kind);
+            this.lastSent.delete(policy.kind);
             return [];
         }
 
